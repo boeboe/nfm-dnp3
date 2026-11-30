@@ -34,7 +34,12 @@ from dnp3py.layers.application import (
     ApplicationResponse,
     ObjectHeader,
 )
-from dnp3py.layers.datalink import DataLinkFrame, DataLinkLayer
+from dnp3py.layers.datalink import (
+    DataLinkFrame,
+    DataLinkLayer,
+    PrimaryFunction,
+    SecondaryFunction,
+)
 from dnp3py.layers.transport import TransportLayer
 from dnp3py.objects.analog import (
     AnalogInput,
@@ -360,12 +365,24 @@ class DNP3Master:
             # Receive and reassemble response
             return self._receive_response(timeout)
 
+    def _frame_is_for_us(self, frame: DataLinkFrame) -> bool:
+        """Return True if the frame is addressed to this master from the outstation."""
+        if frame.destination != self.config.master_address:
+            return False
+        if frame.source != self.config.outstation_address:
+            return False
+        return True
+
     def _receive_response(self, timeout: Optional[float] = None) -> ApplicationResponse:
         """
         Receive and reassemble a complete application response.
 
-        Handles multi-fragment responses by collecting all fragments
-        until FIN flag is set.
+        Handles:
+        - Link-layer ACK/NACK (skip ACK; treat NACK as error)
+        - Address filtering (ignore frames for other masters)
+        - Multi-segment transport reassembly until FIN
+        - Multi-fragment application responses until FIN
+        - Link ACK for confirmed user-data from the outstation
 
         Args:
             timeout: Response timeout (total time for all fragments)
@@ -375,7 +392,7 @@ class DNP3Master:
         """
         timeout = timeout or self.config.response_timeout
         start_time = time.time()
-        self._transport.reset()  # Reset transport layer state
+        self._transport.reset()  # Reset transport layer receive state
 
         # Storage for multi-fragment responses
         fragments: list[ApplicationResponse] = []
@@ -393,44 +410,88 @@ class DNP3Master:
 
             frame = self._receive_frame(remaining_timeout)
 
-            # Reassemble transport layer
+            # Ignore traffic not addressed to this master / not from our outstation
+            if not self._frame_is_for_us(frame):
+                self._logger.debug(
+                    "Ignoring frame dst=%s src=%s (want dst=%s src=%s)",
+                    frame.destination,
+                    frame.source,
+                    self.config.master_address,
+                    self.config.outstation_address,
+                )
+                continue
+
+            # Secondary frames (ACK/NACK/LINK_STATUS) have no transport payload
+            if not frame.is_primary:
+                if frame.function_code == SecondaryFunction.NACK:
+                    raise DNP3ProtocolError(
+                        "Link layer NACK received from outstation",
+                        function_code=frame.function_code,
+                    )
+                # ACK and other secondary frames: keep waiting for user data
+                self._logger.debug(
+                    "Ignoring secondary link frame func=%s",
+                    frame.function_code,
+                )
+                continue
+
+            if not frame.user_data:
+                self._logger.debug("Ignoring primary frame with no user data")
+                continue
+
+            # Acknowledge confirmed user-data so the outstation can send more
+            if frame.function_code == PrimaryFunction.USER_DATA_CONFIRMED:
+                self._send_frame(self._datalink.build_ack())
+
+            # Reassemble transport layer (may span multiple data-link frames)
             apdu, complete = self._transport.reassemble(
                 frame.user_data,
                 timeout_seconds=remaining_timeout,
             )
 
-            if complete and apdu is not None:
-                response = self._application.parse_response(apdu)
-                fragments.append(response)
+            if not complete or apdu is None:
+                # Need more transport segments
+                continue
 
-                # Check for errors in IIN
-                if response.iin.has_errors():
-                    self._logger.warning(f"Response has IIN errors: {response.iin}")
-                if response.iin.has_reserved_bits():
-                    self._logger.warning(
-                        "Response has reserved IIN bits set (raw=0x%02X 0x%02X, decoded=%s)",
-                        response.iin1,
-                        response.iin2,
-                        response.iin,
+            response = self._application.parse_response(apdu)
+            fragments.append(response)
+
+            # Check for errors in IIN
+            if response.iin.has_errors():
+                self._logger.warning(f"Response has IIN errors: {response.iin}")
+            if response.iin.has_reserved_bits():
+                self._logger.warning(
+                    "Response has reserved IIN bits set (raw=0x%02X 0x%02X, decoded=%s)",
+                    response.iin1,
+                    response.iin2,
+                    response.iin,
+                )
+
+            # Application-layer confirmation if required
+            if response.confirm_required:
+                confirm = self._application.build_confirm(
+                    response.sequence,
+                    response.unsolicited,
+                )
+                segments = self._transport.segment(confirm)
+                for segment in segments:
+                    # Confirms are typically unconfirmed at the link layer
+                    confirm_frame = self._datalink.build_frame(
+                        segment,
+                        confirmed=False,
+                        fcv=False,
                     )
+                    self._send_frame(confirm_frame)
 
-                # Handle confirmation if required
-                if response.confirm_required:
-                    confirm = self._application.build_confirm(
-                        response.sequence,
-                        response.unsolicited,
-                    )
-                    segments = self._transport.segment(confirm)
-                    for segment in segments:
-                        confirm_frame = self._datalink.build_frame(segment)
-                        self._send_frame(confirm_frame)
+            # Check if this is the final application fragment
+            if response.final:
+                break
 
-                # Check if this is the final fragment
-                if response.final:
-                    break
+            # Reset transport layer for next application fragment
+            self._transport.reset()
 
-                # Reset transport layer for next fragment
-                self._transport.reset()
+        if not fragments:
+            raise DNP3ProtocolError("No application response fragments received")
 
         # Merge fragments if multiple received
         if len(fragments) == 1:

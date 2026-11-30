@@ -312,6 +312,47 @@ class DataLinkLayer:
 
         return bytes(frame)
 
+    def build_ack(
+        self,
+        destination: Optional[int] = None,
+        source: Optional[int] = None,
+    ) -> bytes:
+        """
+        Build a link-layer ACK (secondary frame from master to outstation).
+
+        Used to acknowledge confirmed user-data frames from the outstation.
+
+        Args:
+            destination: Destination address (defaults to outstation)
+            source: Source address (defaults to master)
+
+        Returns:
+            Frame bytes
+        """
+        if destination is None:
+            destination = self.outstation_address
+        else:
+            self._validate_address(destination, "Destination")
+        if source is None:
+            source = self.master_address
+        else:
+            self._validate_address(source, "Source")
+
+        # DIR=1 (from master), PRM=0 (secondary), function=ACK
+        control = ControlByte.DIR | SecondaryFunction.ACK
+        length = 5
+
+        header = bytearray(START_BYTES)
+        header.append(length)
+        header.append(control)
+        header.extend(destination.to_bytes(2, "little"))
+        header.extend(source.to_bytes(2, "little"))
+
+        frame = bytearray(header)
+        frame.extend(CRC16DNP3.calculate_bytes(header))
+
+        return bytes(frame)
+
     def parse_frame(self, data: bytes) -> tuple[DataLinkFrame, int]:
         """
         Parse a DNP3 data link frame from bytes.
