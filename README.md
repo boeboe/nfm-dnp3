@@ -51,10 +51,10 @@ from dnp3py import DNP3Master, DNP3Config
 
 # Configure connection
 config = DNP3Config(
-    host="192.168.1.100",     # Outstation IP
-    port=20000,               # DNP3 port (default: 20000)
-    master_address=1,         # Master address
-    outstation_address=10,    # Outstation address
+    host="192.168.1.100",  # Outstation IP
+    port=20000,  # DNP3 port (default: 20000)
+    master_address=1,  # Master address
+    outstation_address=10,  # Outstation address
 )
 
 # Create master instance
@@ -147,24 +147,19 @@ config = DNP3Config(
     # Network
     host="192.168.1.100",
     port=20000,
-
     # Addressing
     master_address=1,
     outstation_address=10,
-
     # Timeouts (seconds)
     response_timeout=5.0,
     connection_timeout=10.0,
-    select_timeout=10.0,   # SBO: time between SELECT and OPERATE
-
+    select_timeout=10.0,  # SBO: time between SELECT and OPERATE
     # Retries
     max_retries=3,
     retry_delay=1.0,
-
     # Data Link
     confirm_required=True,
     max_frame_size=250,
-
     # Logging
     log_level="INFO",
     log_raw_frames=False,
@@ -202,8 +197,8 @@ Generate timed pulses on outputs:
 # Pulse ON for 500ms, 3 times
 master.pulse_binary(
     index=0,
-    on_time=500,    # milliseconds
-    off_time=500,   # milliseconds
+    on_time=500,  # milliseconds
+    off_time=500,  # milliseconds
     count=3,
     pulse_on=True,
 )
