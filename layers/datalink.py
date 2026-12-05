@@ -122,6 +122,9 @@ class DataLinkLayer:
     # DNP3 address limits
     MAX_VALID_ADDRESS = 65519  # 0xFFEF - addresses 65520-65535 are reserved
     BROADCAST_ADDRESS = 65535  # 0xFFFF - broadcast address
+    # Broadcast destinations: 0xFFFD (confirm required), 0xFFFE (no confirm),
+    # 0xFFFF (confirm optional)
+    BROADCAST_ADDRESSES = (0xFFFD, 0xFFFE, 0xFFFF)
 
     def __init__(self, master_address: int = 1, outstation_address: int = 10):
         """
@@ -194,7 +197,7 @@ class DataLinkLayer:
 
         if destination is None:
             destination = self.outstation_address
-        else:
+        elif destination not in self.BROADCAST_ADDRESSES:
             self._validate_address(destination, "Destination")
 
         if source is None:
@@ -299,6 +302,47 @@ class DataLinkLayer:
             self._validate_address(source, "Source")
 
         control = ControlByte.DIR | ControlByte.PRM | PrimaryFunction.RESET_LINK
+        length = 5
+
+        header = bytearray(START_BYTES)
+        header.append(length)
+        header.append(control)
+        header.extend(destination.to_bytes(2, "little"))
+        header.extend(source.to_bytes(2, "little"))
+
+        frame = bytearray(header)
+        frame.extend(CRC16DNP3.calculate_bytes(header))
+
+        return bytes(frame)
+
+    def build_ack(
+        self,
+        destination: Optional[int] = None,
+        source: Optional[int] = None,
+    ) -> bytes:
+        """
+        Build a link-layer ACK (secondary frame from master to outstation).
+
+        Used to acknowledge confirmed user-data frames from the outstation.
+
+        Args:
+            destination: Destination address (defaults to outstation)
+            source: Source address (defaults to master)
+
+        Returns:
+            Frame bytes
+        """
+        if destination is None:
+            destination = self.outstation_address
+        else:
+            self._validate_address(destination, "Destination")
+        if source is None:
+            source = self.master_address
+        else:
+            self._validate_address(source, "Source")
+
+        # DIR=1 (from master), PRM=0 (secondary), function=ACK
+        control = ControlByte.DIR | SecondaryFunction.ACK
         length = 5
 
         header = bytearray(START_BYTES)

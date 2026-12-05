@@ -11,7 +11,7 @@ def main():
     config = DNP3Config(
         host="10.248.111.2",
         port=4001,
-        master_address=1,
+        master_address=9901,
         outstation_address=10004,
         response_timeout=5.0,
     )
@@ -19,7 +19,10 @@ def main():
     master = DNP3Master(config)
 
     try:
-        print(f"Connecting to {config.host}:{config.port} (master=1, outstation=10004)...")
+        print(
+            f"Connecting to {config.host}:{config.port} "
+            f"(master={config.master_address}, outstation={config.outstation_address})..."
+        )
         master.open()
         print("Connected.\n--- Integrity Poll ---")
 
