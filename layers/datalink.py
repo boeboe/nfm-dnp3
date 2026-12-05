@@ -315,17 +315,17 @@ class DataLinkLayer:
 
         return bytes(frame)
 
-    def build_ack(
+    def build_secondary_frame(
         self,
+        function: int,
         destination: Optional[int] = None,
         source: Optional[int] = None,
     ) -> bytes:
         """
-        Build a link-layer ACK (secondary frame from master to outstation).
-
-        Used to acknowledge confirmed user-data frames from the outstation.
+        Build a secondary (PRM=0) frame from the master, such as ACK or LINK_STATUS.
 
         Args:
+            function: Secondary function code (SecondaryFunction)
             destination: Destination address (defaults to outstation)
             source: Source address (defaults to master)
 
@@ -341,9 +341,8 @@ class DataLinkLayer:
         else:
             self._validate_address(source, "Source")
 
-        # DIR=1 (from master), PRM=0 (secondary), function=ACK
-        control = ControlByte.DIR | SecondaryFunction.ACK
-        length = 5
+        control = ControlByte.DIR | (function & ControlByte.FUNC_MASK)
+        length = 5  # Control + addresses, no user data
 
         header = bytearray(START_BYTES)
         header.append(length)
@@ -355,6 +354,22 @@ class DataLinkLayer:
         frame.extend(CRC16DNP3.calculate_bytes(header))
 
         return bytes(frame)
+
+    def build_ack(
+        self,
+        destination: Optional[int] = None,
+        source: Optional[int] = None,
+    ) -> bytes:
+        """Build an ACK frame to the outstation."""
+        return self.build_secondary_frame(SecondaryFunction.ACK, destination, source)
+
+    def build_link_status(
+        self,
+        destination: Optional[int] = None,
+        source: Optional[int] = None,
+    ) -> bytes:
+        """Build a LINK_STATUS frame to the outstation."""
+        return self.build_secondary_frame(SecondaryFunction.LINK_STATUS, destination, source)
 
     def parse_frame(self, data: bytes) -> tuple[DataLinkFrame, int]:
         """
