@@ -51,6 +51,7 @@ from dnp3py.objects.binary import (
     parse_binary_outputs,
 )
 from dnp3py.objects.counter import Counter, parse_counters
+from dnp3py.objects.events import EVENT_GROUPS, decode_event, event_size
 from dnp3py.objects.groups import ObjectGroup, ObjectVariation, get_object_size
 from dnp3py.utils.logging import get_logger, log_frame
 
@@ -296,6 +297,8 @@ class DNP3Master:
                         )
                         del self._rx_buffer[:consumed]
 
+                        if not self._is_for_this_master(frame):
+                            continue
                         return frame
                 except (DNP3CRCError, DNP3FrameError):
                     # Invalid frame, skip first byte and try again
@@ -326,19 +329,52 @@ class DNP3Master:
                     port=self.config.port,
                 ) from e
 
+    def _is_for_this_master(self, frame: DataLinkFrame) -> bool:
+        """
+        Check that a frame was sent by the outstation to this master.
+
+        Data link layer, IEEE 1815-2012 Clause 9: a station processes only
+        frames whose destination is its own address. A frame with another
+        destination, from another source, or sent by a master (DIR set) is
+        dropped.
+
+        Args:
+            frame: A parsed frame
+
+        Returns:
+            True if the frame should be processed
+        """
+        if (
+            frame.destination != self.config.master_address
+            or frame.source != self.config.outstation_address
+            or frame.is_from_master
+        ):
+            self._logger.debug(
+                f"Dropping frame not addressed to master {self.config.master_address} "
+                f"from outstation {self.config.outstation_address}: {frame}"
+            )
+            return False
+        return True
+
     def _send_request(
         self,
         apdu: bytes,
         expect_response: bool = True,
         timeout: Optional[float] = None,
+        clear_restart: bool = True,
     ) -> Optional[ApplicationResponse]:
         """
         Send an application layer request and optionally wait for response.
+
+        If the response reports IIN1.7 DEVICE_RESTART and config.clear_restart
+        is set, the restart indication is cleared (see clear_restart()) before
+        the response is returned.
 
         Args:
             apdu: Application Protocol Data Unit to send
             expect_response: Whether to wait for response
             timeout: Response timeout
+            clear_restart: False to skip clearing IIN1.7 for this request
 
         Returns:
             ApplicationResponse if expect_response is True, else None
@@ -363,14 +399,31 @@ class DNP3Master:
                 return None
 
             # Receive and reassemble response
-            return self._receive_response(timeout)
+            response = self._receive_response(timeout)
+
+        if clear_restart and self.config.clear_restart and response.iin.device_restart:
+            if not self.clear_restart():
+                self._logger.warning("Could not clear IIN1.7 DEVICE_RESTART")
+        return response
+
+    def _frame_is_for_us(self, frame: DataLinkFrame) -> bool:
+        """Return True if the frame is addressed to this master from the outstation."""
+        if frame.destination != self.config.master_address:
+            return False
+        if frame.source != self.config.outstation_address:
+            return False
+        return True
 
     def _receive_response(self, timeout: Optional[float] = None) -> ApplicationResponse:
         """
         Receive and reassemble a complete application response.
 
-        Handles multi-fragment responses by collecting all fragments
-        until FIN flag is set.
+        Handles:
+        - Address filtering (ignore frames for other masters)
+        - Link-layer secondary / management frames via `_answer_link_frame`
+        - Multi-segment transport reassembly until FIN
+        - Multi-fragment application responses until FIN
+        - Link ACK for confirmed user-data from the outstation
 
         Args:
             timeout: Response timeout (total time for all fragments)
@@ -380,7 +433,7 @@ class DNP3Master:
         """
         timeout = timeout or self.config.response_timeout
         start_time = time.time()
-        self._transport.reset()  # Reset transport layer state
+        self._transport.reset()  # Reset transport layer receive state
 
         # Storage for multi-fragment responses
         fragments: list[ApplicationResponse] = []
@@ -397,47 +450,71 @@ class DNP3Master:
                 )
 
             frame = self._receive_frame(remaining_timeout)
+
+            # Ignore traffic not addressed to this master / not from our outstation
+            # before answering link frames (do not ACK other masters' traffic).
+            if not self._frame_is_for_us(frame):
+                self._logger.debug(
+                    "Ignoring frame dst=%s src=%s (want dst=%s src=%s)",
+                    frame.destination,
+                    frame.source,
+                    self.config.master_address,
+                    self.config.outstation_address,
+                )
+                continue
+
             if not self._answer_link_frame(frame):
                 continue
 
-            # Reassemble transport layer
+            # Reassemble transport layer (may span multiple data-link frames)
             apdu, complete = self._transport.reassemble(
                 frame.user_data,
                 timeout_seconds=remaining_timeout,
             )
 
-            if complete and apdu is not None:
-                response = self._application.parse_response(apdu)
-                fragments.append(response)
+            if not complete or apdu is None:
+                # Need more transport segments
+                continue
 
-                # Check for errors in IIN
-                if response.iin.has_errors():
-                    self._logger.warning(f"Response has IIN errors: {response.iin}")
-                if response.iin.has_reserved_bits():
-                    self._logger.warning(
-                        "Response has reserved IIN bits set (raw=0x%02X 0x%02X, decoded=%s)",
-                        response.iin1,
-                        response.iin2,
-                        response.iin,
+            response = self._application.parse_response(apdu)
+            fragments.append(response)
+
+            # Check for errors in IIN
+            if response.iin.has_errors():
+                self._logger.warning(f"Response has IIN errors: {response.iin}")
+            if response.iin.has_reserved_bits():
+                self._logger.warning(
+                    "Response has reserved IIN bits set (raw=0x%02X 0x%02X, decoded=%s)",
+                    response.iin1,
+                    response.iin2,
+                    response.iin,
+                )
+
+            # Application-layer confirmation if required
+            if response.confirm_required:
+                confirm = self._application.build_confirm(
+                    response.sequence,
+                    response.unsolicited,
+                )
+                segments = self._transport.segment(confirm)
+                for segment in segments:
+                    # Confirms are typically unconfirmed at the link layer
+                    confirm_frame = self._datalink.build_frame(
+                        segment,
+                        confirmed=False,
+                        fcv=False,
                     )
+                    self._send_frame(confirm_frame)
 
-                # Handle confirmation if required
-                if response.confirm_required:
-                    confirm = self._application.build_confirm(
-                        response.sequence,
-                        response.unsolicited,
-                    )
-                    segments = self._transport.segment(confirm)
-                    for segment in segments:
-                        confirm_frame = self._datalink.build_frame(segment)
-                        self._send_frame(confirm_frame)
+            # Check if this is the final application fragment
+            if response.final:
+                break
 
-                # Check if this is the final fragment
-                if response.final:
-                    break
+            # Reset transport layer for next application fragment
+            self._transport.reset()
 
-                # Reset transport layer for next fragment
-                self._transport.reset()
+        if not fragments:
+            raise DNP3ProtocolError("No application response fragments received")
 
         # Merge fragments if multiple received
         if len(fragments) == 1:
@@ -1118,20 +1195,8 @@ class DNP3Master:
                         )
                     elif group == ObjectGroup.COUNTER:
                         result.counters.append(Counter.from_bytes(obj_data, index, variation))
-                    elif group == ObjectGroup.BINARY_INPUT_EVENT:
-                        result.binary_inputs.append(
-                            BinaryInput.from_bytes(obj_data, index, variation)
-                        )
-                    elif group == ObjectGroup.BINARY_OUTPUT_EVENT:
-                        result.binary_outputs.append(
-                            BinaryOutput.from_bytes(obj_data, index, variation)
-                        )
-                    elif group == ObjectGroup.ANALOG_INPUT_EVENT:
-                        result.analog_inputs.append(
-                            AnalogInput.from_bytes(obj_data, index, variation)
-                        )
-                    elif group == ObjectGroup.COUNTER_EVENT:
-                        result.counters.append(Counter.from_bytes(obj_data, index, variation))
+                    elif group in EVENT_GROUPS:
+                        self._add_event(result, group, variation, obj_data, index)
 
                 continue
 
@@ -1178,25 +1243,32 @@ class DNP3Master:
                 result.counters.extend(
                     parse_counters(obj_data, obj_header.range_start, count, variation)
                 )
-            # Handle event groups (map to their static counterparts)
-            elif group == ObjectGroup.BINARY_INPUT_EVENT:
-                result.binary_inputs.extend(
-                    parse_binary_inputs(obj_data, obj_header.range_start, count, variation)
-                )
-            elif group == ObjectGroup.BINARY_OUTPUT_EVENT:
-                result.binary_outputs.extend(
-                    parse_binary_outputs(obj_data, obj_header.range_start, count, variation)
-                )
-            elif group == ObjectGroup.ANALOG_INPUT_EVENT:
-                result.analog_inputs.extend(
-                    parse_analog_inputs(obj_data, obj_header.range_start, count, variation)
-                )
-            elif group == ObjectGroup.COUNTER_EVENT:
-                result.counters.extend(
-                    parse_counters(obj_data, obj_header.range_start, count, variation)
-                )
+            # Event groups have their own layouts (flags, value, time)
+            elif group in EVENT_GROUPS:
+                size = event_size(group, variation)
+                for i in range(count):
+                    self._add_event(
+                        result,
+                        group,
+                        variation,
+                        obj_data[i * size : (i + 1) * size],
+                        obj_header.range_start + i,
+                    )
 
         return result
+
+    @staticmethod
+    def _add_event(result: PollResult, group: int, variation: int, data: bytes, index: int) -> None:
+        """Decode one event object and add it to the list for its point type."""
+        event = decode_event(group, variation, data, index)
+        if isinstance(event, BinaryInput):
+            result.binary_inputs.append(event)
+        elif isinstance(event, BinaryOutput):
+            result.binary_outputs.append(event)
+        elif isinstance(event, Counter):
+            result.counters.append(event)
+        else:
+            result.analog_inputs.append(event)
 
     def _parse_binary_inputs(self, response: ApplicationResponse) -> list[BinaryInput]:
         """Parse binary inputs from response."""
@@ -1227,6 +1299,33 @@ class DNP3Master:
     # Utility methods
     # =========================================================================
 
+    def clear_restart(self) -> bool:
+        """
+        Clear the outstation's IIN1.7 DEVICE_RESTART indication.
+
+        Writes 0 to index 7 of object group 80 variation 1 (internal
+        indications), as the master does after the outstation reports a
+        restart.
+
+        Returns:
+            True if the outstation accepted the write
+        """
+        header = ObjectHeader(
+            group=ObjectGroup.INTERNAL_INDICATIONS,
+            variation=1,
+            qualifier=QualifierCode.UINT8_START_STOP,
+            range_start=7,
+            range_stop=7,
+            data=b"\x00",
+        )
+        apdu = self._application.build_request(AppLayerFunction.WRITE, [header])
+        try:
+            response = self._send_request(apdu, clear_restart=False)
+        except DNP3Error as e:
+            self._logger.warning(f"Clearing IIN1.7 failed: {e}")
+            return False
+        return response is not None and not response.iin.has_errors()
+
     def cold_restart(self) -> bool:
         """
         Request a cold restart of the outstation.
@@ -1254,6 +1353,43 @@ class DNP3Master:
             return response is not None
         except DNP3Error:
             return False
+
+    def send_broadcast(
+        self,
+        function: int,
+        objects: Optional[list[ObjectHeader]] = None,
+        destination: int = DataLinkLayer.BROADCAST_ADDRESS,
+    ) -> None:
+        """
+        Send a request to a broadcast address.
+
+        Outstations do not respond to a broadcast request; each sets IIN1.0
+        (broadcast) in its next response. The frames are sent as
+        UNCONFIRMED_USER_DATA, since no station acknowledges a broadcast.
+
+        Args:
+            function: Application function code (e.g. AppLayerFunction.WRITE)
+            objects: Object headers of the request
+            destination: 0xFFFD (application confirm required), 0xFFFE (no
+                confirm) or 0xFFFF (confirm optional)
+
+        Raises:
+            ValueError: If destination is not a broadcast address
+        """
+        if destination not in DataLinkLayer.BROADCAST_ADDRESSES:
+            raise ValueError(
+                f"Broadcast destination must be one of 0xFFFD, 0xFFFE, 0xFFFF, got {destination!r}"
+            )
+        apdu = self._application.build_request(function, objects)
+        with self._lock:
+            for segment in self._transport.segment(apdu):
+                frame = self._datalink.build_frame(
+                    segment,
+                    destination=destination,
+                    confirmed=False,
+                    fcv=False,
+                )
+                self._send_frame(frame)
 
     def enable_unsolicited(self, class_mask: int = 0x07) -> bool:
         """
