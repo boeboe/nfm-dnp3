@@ -2,10 +2,7 @@
 
 from unittest.mock import MagicMock
 
-import pytest
-
 from dnp3py.core.config import DNP3Config
-from dnp3py.core.exceptions import DNP3ProtocolError
 from dnp3py.core.master import DNP3Master
 from dnp3py.layers.datalink import (
     START_BYTES,
@@ -164,13 +161,19 @@ class TestMasterReceiveFiltering:
         response = self.master._receive_response(timeout=2.0)
         assert response.objects[0].count == 2
 
-    def test_nack_raises(self):
+    def test_nack_is_skipped(self):
+        """Link NACK has no user data and must not break the receive path."""
+        transport = TransportLayer()
+        segments = transport.segment(_apdu_response(1))
         nack = _secondary_frame(9901, 10004, SecondaryFunction.NACK)
+        data = _outstation_user_data_frame(9901, 10004, segments[0])
         dl = DataLinkLayer(9901, 10004)
-        self.master._receive_frame = MagicMock(side_effect=[dl.parse_frame(nack)[0]])
+        self.master._receive_frame = MagicMock(
+            side_effect=[dl.parse_frame(nack)[0], dl.parse_frame(data)[0]]
+        )
 
-        with pytest.raises(DNP3ProtocolError, match="NACK"):
-            self.master._receive_response(timeout=2.0)
+        response = self.master._receive_response(timeout=2.0)
+        assert response.objects[0].count == 1
 
     def test_reassembles_multi_segment_transport(self):
         """All transport segments must be collected before parsing the APDU."""
@@ -185,9 +188,7 @@ class TestMasterReceiveFiltering:
             dl.parse_frame(_outstation_user_data_frame(9901, 10004, seg))[0] for seg in segments
         ]
         # Insert a wrong-master frame between segments — must be ignored
-        interloper = dl.parse_frame(
-            _outstation_user_data_frame(1, 10004, segments[0])
-        )[0]
+        interloper = dl.parse_frame(_outstation_user_data_frame(1, 10004, segments[0]))[0]
         frames_with_noise = [frames[0], interloper, *frames[1:]]
 
         self.master._receive_frame = MagicMock(side_effect=frames_with_noise)
